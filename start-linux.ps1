@@ -9,7 +9,6 @@ $ErrorActionPreference = 'Stop'
 $namespace = 'unix-lab'
 $vmName = 'ubuntu-lab'
 $sshKey = Join-Path $HOME '.ssh\k8s-debian-mini'
-$virtctl = Join-Path $env:LOCALAPPDATA 'Programs\virtctl\virtctl.exe'
 
 $minikubeCommand = Get-Command minikube -ErrorAction SilentlyContinue
 if (-not $minikubeCommand) {
@@ -23,7 +22,6 @@ if (-not $minikubeCommand) {
 $kubectlCommand = Get-Command kubectl -ErrorAction Stop
 $sshCommand = Get-Command ssh -ErrorAction Stop
 
-if (-not (Test-Path $virtctl)) { throw "virtctl was not found at $virtctl" }
 if (-not (Test-Path $sshKey)) { throw "SSH private key was not found at $sshKey" }
 
 $dockerCommand = Get-Command docker -ErrorAction SilentlyContinue
@@ -163,73 +161,60 @@ if ($vmNeedsStartupDelay) {
 }
 
 $portForwardProcess = $null
-$sshReady = Test-SshReady
-Write-Host "[DEBUG] SSH available before port forwarding: $sshReady."
-if (-not $sshReady) {
-    $expectedCommand = "port-forward vm/$vmName ${LocalPort}:22 -n $namespace"
-    $staleForwards = Get-CimInstance Win32_Process | Where-Object {
-        $_.Name -ieq 'virtctl.exe' -and $_.CommandLine -and $_.CommandLine.Contains($expectedCommand)
-    }
-    foreach ($staleForward in $staleForwards) {
-        Stop-Process -Id $staleForward.ProcessId -Force -ErrorAction SilentlyContinue
-    }
-    for ($attempt = 0; $attempt -lt 10 -and (Test-LocalTcpPort -Port $LocalPort); $attempt++) {
-        Start-Sleep -Milliseconds 250
-    }
-    if (Test-LocalTcpPort -Port $LocalPort) {
-        throw "Port $LocalPort is open but SSH is not responding. Close the other process using that port and retry."
-    }
-
-    $sshReady = $false
-    for ($forwardAttempt = 1; $forwardAttempt -le 2 -and -not $sshReady; $forwardAttempt++) {
-        if ($portForwardProcess -and -not $portForwardProcess.HasExited) {
-            Stop-Process -Id $portForwardProcess.Id -Force -ErrorAction SilentlyContinue
-            $portForwardProcess.WaitForExit()
+$relayPid = $null
+$launcherPod = $null
+try {
+    $sshReady = Test-SshReady
+    Write-Host "[DEBUG] SSH available before port forwarding: $sshReady."
+    if (-not $sshReady) {
+        $expectedCommand = "port-forward vm/$vmName ${LocalPort}:22 -n $namespace"
+        $staleForwards = Get-CimInstance Win32_Process | Where-Object {
+            $_.Name -ieq 'virtctl.exe' -and $_.CommandLine -and $_.CommandLine.Contains($expectedCommand)
         }
-
+        foreach ($staleForward in $staleForwards) {
+            Stop-Process -Id $staleForward.ProcessId -Force -ErrorAction SilentlyContinue
+        }
         for ($attempt = 0; $attempt -lt 10 -and (Test-LocalTcpPort -Port $LocalPort); $attempt++) {
             Start-Sleep -Milliseconds 250
         }
         if (Test-LocalTcpPort -Port $LocalPort) {
-            throw "Port $LocalPort is still occupied; close the other process using it and retry."
+            throw "Port $LocalPort is open but SSH is not responding. Close the process using that port and retry."
         }
 
-        Write-Host "Opening the SSH port forward in a separate PowerShell window on localhost:$LocalPort (attempt $forwardAttempt of 2)..."
-        $portForwardProcess = Start-Process -FilePath $virtctl `
-            -ArgumentList @('port-forward', "vm/$vmName", "${LocalPort}:22", '-n', $namespace) `
-            -PassThru
-        Write-Host "[DEBUG] Started virtctl port-forward process with PID $($portForwardProcess.Id)."
+        $launcherPod = & $kubectlCommand.Source -n $namespace get pod `
+            -l "kubevirt.io/domain=$vmName" -o 'jsonpath={.items[0].metadata.name}'
+        if ($LASTEXITCODE -ne 0 -or -not "$launcherPod".Trim()) {
+            throw "Could not find the launcher pod for VM $vmName."
+        }
+        $launcherPod = "$launcherPod".Trim()
 
+        # KubeVirt's masquerade interface exposes the guest at 10.0.2.2 inside its launcher pod.
+        $relayCommand = 'ncat --listen --keep-open --source-port 2222 --sh-exec "ncat 10.0.2.2 22" </dev/null >/tmp/ssh-relay.log 2>&1 & echo $!'
+        $relayPid = (& $kubectlCommand.Source -n $namespace exec $launcherPod -c compute -- sh -c $relayCommand).Trim()
+        if ($LASTEXITCODE -ne 0 -or $relayPid -notmatch '^\d+$') {
+            throw "Could not start the SSH relay in launcher pod $launcherPod."
+        }
+
+        Write-Host "Opening Kubernetes pod port-forward on localhost:$LocalPort..."
+        $portForwardProcess = Start-Process -FilePath $kubectlCommand.Source `
+            -ArgumentList @('port-forward', '-n', $namespace, "pod/$launcherPod", "${LocalPort}:2222") `
+            -PassThru -WindowStyle Hidden
+        $sshReady = $false
         for ($attempt = 0; $attempt -lt 60; $attempt++) {
             if (Test-SshReady) {
                 $sshReady = $true
-                Write-Host "[DEBUG] SSH became available after $($attempt + 1) readiness check(s)."
                 break
             }
             if ($portForwardProcess.HasExited) {
-                Write-Host "[DEBUG] Port-forward process exited with code $($portForwardProcess.ExitCode)."
-                break
+                throw "kubectl port-forward exited with code $($portForwardProcess.ExitCode)."
             }
             Start-Sleep -Milliseconds 500
         }
-
         if (-not $sshReady) {
-            if ($portForwardProcess -and -not $portForwardProcess.HasExited) {
-                Stop-Process -Id $portForwardProcess.Id -Force -ErrorAction SilentlyContinue
-                $portForwardProcess.WaitForExit()
-            }
-            if ($forwardAttempt -lt 2) {
-                Write-Host 'SSH is not reachable yet; restarting the port forward and retrying once...'
-            }
+            throw "SSH did not become ready through the pod port-forward on port $LocalPort."
         }
     }
 
-    if (-not $sshReady) {
-        throw "SSH did not become ready through the port forward on port $LocalPort."
-    }
-}
-
-try {
     if (-not $Inventory -or $Shell) {
         Write-Host 'Opening an interactive Ubuntu shell. Type exit to return.'
         & $sshCommand.Source -i $sshKey -p $LocalPort 'student@127.0.0.1'
@@ -253,5 +238,9 @@ printf '\n===== Filesystems =====\n'; df -hT
 } finally {
     if ($portForwardProcess -and -not $portForwardProcess.HasExited) {
         Stop-Process -Id $portForwardProcess.Id -Force
+    }
+    if ($relayPid -and $launcherPod) {
+        & $kubectlCommand.Source -n $namespace exec $launcherPod -c compute -- `
+            sh -c "kill -TERM $relayPid 2>/dev/null || true" 2>$null | Out-Null
     }
 }

@@ -1,0 +1,4 @@
+method,elapsed_seconds,rows_verified
+Sequential,33.395605,1000000
+Two OS processes (first half / second half),35.725059,1000000
+Ten OS processes (10 paired parts),38.552930,1000000
